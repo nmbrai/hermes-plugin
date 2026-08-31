@@ -1,0 +1,68 @@
+# Stand-ins for the Hermes runtime so adapter.py imports outside a Hermes
+# checkout. Only the surface the adapter touches is modelled; shapes follow
+# gateway/platforms/base.py and gateway/config.py (hermes-agent 0.20.x).
+import sys, types, asyncio
+from dataclasses import dataclass, field
+from enum import Enum
+from typing import Any, Optional, List
+import pytest
+
+gateway = types.ModuleType("gateway"); platforms = types.ModuleType("gateway.platforms")
+base = types.ModuleType("gateway.platforms.base"); config = types.ModuleType("gateway.config")
+agent = types.ModuleType("agent"); secret_scope = types.ModuleType("agent.secret_scope")
+
+class Platform(Enum):
+    LOCAL = "local"
+    @classmethod
+    def _missing_(cls, value):
+        m = object.__new__(cls); m._name_ = str(value).upper(); m._value_ = value
+        cls._value2member_map_[value] = m; return m
+
+@dataclass
+class PlatformConfig:
+    enabled: bool = False
+    token: Optional[str] = None
+    extra: dict = field(default_factory=dict)
+
+class MessageType(Enum):
+    TEXT = "text"; VOICE = "voice"; PHOTO = "photo"
+
+@dataclass
+class SessionSource:
+    chat_id: str; chat_name: Optional[str] = None; chat_type: str = "dm"
+    user_id: Optional[str] = None; user_name: Optional[str] = None; message_id: Optional[str] = None
+
+@dataclass
+class MessageEvent:
+    text: str; message_type: MessageType = MessageType.TEXT; source: Any = None; raw_message: Any = None
+    message_id: Optional[str] = None; reply_to_message_id: Optional[str] = None; timestamp: Any = None
+
+@dataclass
+class SendResult:
+    success: bool; message_id: Optional[str] = None; error: Optional[str] = None; raw_response: Any = None
+
+class BasePlatformAdapter:
+    def __init__(self, config, platform):
+        self.config = config; self.platform = platform; self.name = platform.value; self._running = False
+        self.handled: List[MessageEvent] = []; self.fatal = None; self.wired = False
+    def _mark_connected(self): self._running = True
+    def _mark_disconnected(self): self._running = False
+    def _set_fatal_error(self, code, message, *, retryable): self._running = False; self.fatal = (code, message, retryable)
+    def _wire_plugin_handlers(self, native=None): self.wired = True
+    def build_source(self, chat_id, chat_name=None, chat_type="dm", user_id=None, user_name=None, message_id=None, **kw):
+        return SessionSource(chat_id, chat_name, chat_type, user_id, user_name, message_id)
+    async def handle_message(self, event): self.handled.append(event)
+    async def send_typing(self, chat_id, metadata=None): pass
+    async def get_chat_info(self, chat_id): return {}
+
+class UnscopedSecretError(Exception): pass
+def get_secret(name, default=None):
+    import os; return os.getenv(name, default)
+
+base.BasePlatformAdapter = BasePlatformAdapter; base.MessageEvent = MessageEvent; base.MessageType = MessageType; base.SendResult = SendResult
+config.Platform = Platform; config.PlatformConfig = PlatformConfig
+secret_scope.UnscopedSecretError = UnscopedSecretError; secret_scope.get_secret = get_secret
+sys.modules.update({"gateway": gateway, "gateway.platforms": platforms, "gateway.platforms.base": base, "gateway.config": config, "agent": agent, "agent.secret_scope": secret_scope})
+
+@pytest.fixture
+def PlatformConfigCls(): return PlatformConfig
