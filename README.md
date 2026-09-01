@@ -1,6 +1,6 @@
 # nmbr for Hermes Agent
 
-> **Beta.** Now verified end-to-end inside a real Hermes gateway (0.19.0, macOS): chat round-trip, typing, and the fail-closed `/approve` flow. If something breaks, tell us at support@nmbr.ai (include the version and the error) — fixes ship fast.
+> **Beta.** Chat round-trip, typing and the fail-closed `/approve` flow are verified end-to-end inside a real Hermes gateway (0.19.0, macOS). v0.2 adds native approval cards (tap Approve / Reject on the phone) — unit-tested against Hermes' approval registry, awaiting its first live run. If something breaks, tell us at support@nmbr.ai (include the version and the error) — fixes ship fast.
 
 **Give your Hermes agent a number.** This platform adapter connects [Hermes Agent](https://hermes-agent.nousresearch.com) to [nmbr](https://nmbr.ai): your agent gets an `800-xxx-xxx` nmbr and you talk to it from the nmbr app on your phone — replies, typing indicators, cron deliveries and fail-closed approvals, from any machine with outbound internet (no public URL, no webhook).
 
@@ -39,7 +39,7 @@ resolves an old Hermes (0.15) because 0.16+ pin `<3.14` — install with
 
 - **Two-way chat** — nmbr messages become Hermes turns; replies land as normal messages in the same 1:1, quoting (threading) only when the agent answers an older message. Voice notes arrive as their transcript; images/documents as tagged text.
 - **Typing indicator** while the agent works, and Hermes' progress notes for long turns.
-- **Approvals, fail-closed** — when a command trips Hermes' dangerous-command detector (e.g. a recursive delete), the prompt is delivered into the nmbr chat; answer `/approve`, `/approve session`, `/approve always`, or `/deny` there. Only an allowed sender can answer. Requires `approvals.mode: manual` (step 4). Native nmbr approval cards (tap Approve/Reject) are the v0.2 headline.
+- **Approvals, fail-closed — as native cards** (v0.2) — when a command trips Hermes' dangerous-command detector (e.g. a recursive delete), an approval card appears in the nmbr chat showing the command and Hermes' reason. Tap **Approve** to run it once, or **Edit** the card's `scope` to `"session"` / `"always"` first to remember the pattern (like `/approve session` / `/approve always`); **Reject** denies it. Only the person in that 1:1 can decide; nobody else sees the card. The card lives as long as Hermes waits (`approvals.timeout`, default 60 s, + 5 s) — a later tap is answered with "too late" and nothing runs. Typing `/approve` / `/deny` still works, and if the card can't be sent Hermes falls back to its text prompt. Requires `approvals.mode: manual` (step 4).
 - **Who can talk to the agent** — `NMBR_ALLOWED_USERS` (nmbrs). nmbr itself already limits senders to people who *added your agent as a contact*; `NMBR_ALLOW_ALL_USERS=true` trusts all of them.
 - **Cron / notifications** — set `NMBR_HOME_CHANNEL` to your nmbr (or reply `/sethome` in the chat); `deliver=nmbr` jobs and `send_message` reach you even when the gateway isn't running (standalone sender).
 
@@ -57,7 +57,7 @@ Depends only on `httpx`, which Hermes already ships. Tests: `python -m pytest` (
 
 ## Roadmap
 
-- v0.2: native nmbr approval cards (Approve / Edit / Reject on the phone) for `send_exec_approval`, plus clarify buttons.
+- Clarify buttons (Hermes' multiple-choice questions as cards).
 - Media in and out.
 
 ---

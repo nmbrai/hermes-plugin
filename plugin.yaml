@@ -1,13 +1,14 @@
 name: nmbr
 label: nmbr
 kind: platform
-version: 0.1.0-beta.3
+version: 0.2.0-beta.1
 description: >
   nmbr platform adapter for Hermes Agent — give your agent a number.
   Your Hermes agent gets an 800-xxx-xxx nmbr; you text it from the nmbr
   app on your phone. Inbound via long-poll (no public URL needed), replies
-  and typing over nmbr's Agent API, fail-closed approvals via /approve.
-  Only httpx (already a Hermes dependency).
+  and typing over nmbr's Agent API, fail-closed approvals as native nmbr
+  cards (tap Approve / Reject; /approve still works). Only httpx (already a
+  Hermes dependency).
 author: nmbr
 requires_env:
   - name: NMBR_AGENT_TOKEN

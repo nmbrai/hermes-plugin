@@ -34,9 +34,13 @@ Identity model: nmbr authenticates every sender; ``user_id`` is the
 sender's nmbr, so ``NMBR_ALLOWED_USERS`` is a list of nmbrs. nmbr itself
 only lets people who ADDED the agent as a contact message it at all.
 
-Approvals: Hermes' text fallback applies — dangerous-command prompts arrive
-as a message in the nmbr chat and you reply ``/approve`` / ``/always`` /
-``/cancel``. Native nmbr approval cards are a later version.
+Approvals (v0.2): a dangerous command becomes a native nmbr approval card
+(``POST /agent/v1/actions``, kind ``hermes.exec``). Tapping Approve/Reject on
+the phone resolves Hermes' waiting agent thread through
+``tools.approval.resolve_gateway_approval`` — the same mechanism as the typed
+``/approve`` / ``/deny``, which keep working. Edit the card's ``scope`` to
+``session`` or ``always`` before approving to remember the pattern. If the
+card cannot be sent, the gateway falls back to its plain-text prompt.
 """
 
 from __future__ import annotations
@@ -74,6 +78,17 @@ except ImportError:  # pragma: no cover - older Hermes
         return os.getenv(name, default)
 
 
+try:  # gateway approval registry — resolves the agent thread blocked on a dangerous command
+    from tools.approval import resolve_gateway_approval as _resolve_gateway_approval
+except ImportError:  # pragma: no cover - outside a Hermes runtime
+    _resolve_gateway_approval = None  # type: ignore[assignment]
+
+try:
+    from tools.approval import _get_approval_timeout as _hermes_approval_timeout
+except ImportError:  # pragma: no cover - older Hermes or outside the runtime
+    _hermes_approval_timeout = None  # type: ignore[assignment]
+
+
 def _get_scoped_secret(name: str, default: Optional[str] = None) -> Optional[str]:
     """Profile-scope-aware secret read with the default-profile env fallback."""
     try:
@@ -92,6 +107,12 @@ LONG_POLL_WAIT_SECONDS = 25         # server caps at 25
 RECONNECT_BACKOFF = [1, 2, 5, 10, 30]
 TYPING_MIN_INTERVAL_SECONDS = 4.0   # Hermes pings every 2 s; nmbr needs far less
 DEDUP_MAX_SIZE = 2000
+EXEC_APPROVAL_KIND = "hermes.exec"    # card kind for dangerous-command approvals
+EXEC_APPROVAL_MIN_TTL_SECONDS = 60    # nmbr's minimum expiresAt
+EXEC_APPROVAL_GRACE_SECONDS = 5       # card outlives Hermes' own wait by this much
+EXEC_APPROVAL_DEFAULT_TIMEOUT = 60    # Hermes approvals.timeout default
+PENDING_EXEC_MAX = 200
+EXEC_SCOPES = ("once", "session", "always")
 _NMBR_RE = re.compile(r"^\d{3}-\d{3}-\d{3}$")
 
 
@@ -166,6 +187,46 @@ def is_connected(config) -> bool:
     return bool(_resolve_token(extra))
 
 
+def hermes_approval_timeout() -> int:
+    """Hermes' ``approvals.timeout`` (seconds) — how long the agent thread waits."""
+    if _hermes_approval_timeout is not None:
+        try:
+            return max(int(_hermes_approval_timeout()), 0)
+        except Exception:
+            pass
+    return EXEC_APPROVAL_DEFAULT_TIMEOUT
+
+
+def exec_approval_ttl_seconds(timeout: Optional[int] = None) -> int:
+    """Card lifetime: Hermes' wait + a small grace, never under nmbr's 60 s minimum."""
+    t = hermes_approval_timeout() if timeout is None else timeout
+    return max(EXEC_APPROVAL_MIN_TTL_SECONDS, t + EXEC_APPROVAL_GRACE_SECONDS)
+
+
+def exec_approval_description(command: str, description: str, *, allow_permanent: bool, smart_denied: bool) -> str:
+    """Card body (≤ 2000 chars): the command, Hermes' reason, and how to widen the scope."""
+    cmd = command if len(command) <= 1200 else command[:1200] + "…"
+    lines = [cmd, "", f"Reason: {description}"]
+    if smart_denied:
+        lines += ["", "Smart DENY — owner override applies to this one operation only."]
+    else:
+        scopes = "\"session\" (this session) or \"always\" (permanently)" if allow_permanent else "\"session\" (this session)"
+        lines += ["", f"Approve runs it once. To remember this pattern, edit scope to {scopes} before approving."]
+    return "\n".join(lines)[:2000]
+
+
+def exec_scope_from_action(action: Dict[str, Any], *, allow_permanent: bool, smart_denied: bool) -> str:
+    """Map the (possibly edited) card payload to Hermes' choice: once | session | always."""
+    edited = action.get("editedPayload")
+    scope = (edited or {}).get("scope") if isinstance(edited, dict) else None
+    scope = str(scope).strip().lower() if scope is not None else "once"
+    if scope not in EXEC_SCOPES or smart_denied:
+        return "once"
+    if scope == "always" and not allow_permanent:
+        return "session"
+    return scope
+
+
 class NmbrAdapter(BasePlatformAdapter):
     """Long-poll the nmbr Agent API; reply over it."""
 
@@ -186,6 +247,8 @@ class NmbrAdapter(BasePlatformAdapter):
         # message go top-level (like a person would); reply_to is only kept
         # when answering an OLDER message, where the quote disambiguates.
         self._last_inbound: Dict[str, str] = {}
+        # Exec-approval cards in flight: nmbr action id → {session_key, chat_id, …}.
+        self._pending_exec: Dict[str, Dict[str, Any]] = {}
 
     # -- HTTP ----------------------------------------------------------------
 
@@ -194,7 +257,7 @@ class NmbrAdapter(BasePlatformAdapter):
             "Authorization": f"Bearer {self._token}",
             "Content-Type": "application/json",
             "Accept": "application/json",
-            "User-Agent": "hermes-nmbr/0.1",
+            "User-Agent": "hermes-nmbr/0.2",
         }
 
     async def _api(self, method: str, path: str, *, json: Any = None, params: Any = None, timeout: float = 15.0) -> Any:
@@ -263,6 +326,7 @@ class NmbrAdapter(BasePlatformAdapter):
             await self._client.aclose()
             self._client = None
         self._seen.clear()
+        self._pending_exec.clear()
         logger.info("[%s] Disconnected", self.name)
 
     async def _poll_loop(self) -> None:
@@ -313,6 +377,9 @@ class NmbrAdapter(BasePlatformAdapter):
         if etype == "contact.added":
             user = payload.get("user") or {}
             logger.info("[%s] %s added the agent as a contact", self.name, user.get("nmbr"))
+            return
+        if etype in ("action.approved", "action.rejected", "action.expired"):
+            await self._on_action_event(etype, payload.get("action") or {})
             return
         if etype != "message.received":
             return
@@ -398,6 +465,98 @@ class NmbrAdapter(BasePlatformAdapter):
     async def get_chat_info(self, chat_id: str) -> Dict[str, Any]:
         return {"name": chat_id, "type": "dm", "chat_id": chat_id}
 
+    # -- Exec approvals (native nmbr cards) ------------------------------------
+
+    async def send_exec_approval(
+        self,
+        chat_id: str,
+        command: str,
+        session_key: str,
+        description: str = "dangerous command",
+        metadata: Optional[Dict[str, Any]] = None,
+        allow_permanent: bool = True,
+        smart_denied: bool = False,
+    ) -> SendResult:
+        """Gateway contract (see ``gateway/run.py`` ``_approval_notify_sync``):
+        render Hermes' dangerous-command prompt as a native nmbr approval card.
+
+        The agent thread is already blocked in ``tools.approval``; the card's
+        decision arrives as an ``action.*`` event and is resolved in
+        :meth:`_on_action_event`. Any failure here returns ``success=False`` so
+        the gateway sends its plain-text ``/approve`` prompt instead.
+        """
+        del metadata  # nmbr 1:1s have no threads
+        if not self._client:
+            return SendResult(success=False, error="not connected")
+        if _resolve_gateway_approval is None:
+            return SendResult(success=False, error="tools.approval unavailable; use the text prompt")
+        if len(self._pending_exec) >= PENDING_EXEC_MAX:
+            return SendResult(success=False, error="too many exec approvals in flight")
+        ttl = exec_approval_ttl_seconds()
+        expires_at = datetime.fromtimestamp(time.time() + ttl, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+        body: Dict[str, Any] = {
+            **_target(chat_id),
+            "kind": EXEC_APPROVAL_KIND,
+            "title": "Smart DENY — run this once anyway?" if smart_denied else "Run this command?",
+            "description": exec_approval_description(command, description, allow_permanent=allow_permanent, smart_denied=smart_denied),
+            "payload": {"scope": "once"},
+            "expiresAt": expires_at,
+        }
+        try:
+            # The gateway waits ≤ 15 s for this call before falling back to text.
+            res = await self._api("POST", "/agent/v1/actions", json=body, timeout=10.0) or {}
+        except Exception as e:
+            logger.warning("[%s] Approval card failed (%s); gateway falls back to text", self.name, e)
+            return SendResult(success=False, error=str(e))
+        action = res.get("action") or {}
+        action_id = action.get("id")
+        if not action_id:
+            return SendResult(success=False, error="no action id in response")
+        self._pending_exec[action_id] = {
+            "session_key": session_key,
+            "chat_id": res.get("conversationId") or action.get("conversationId") or chat_id,
+            "allow_permanent": allow_permanent,
+            "smart_denied": smart_denied,
+            "sent_at": time.monotonic(),
+        }
+        logger.info("[%s] Approval card %s sent for session %s (ttl %ds)", self.name, action_id, session_key, ttl)
+        return SendResult(success=True, message_id=(res.get("message") or {}).get("id"), raw_response=res)
+
+    async def _on_action_event(self, etype: str, action: Dict[str, Any]) -> None:
+        """``action.approved|rejected|expired`` → unblock the waiting agent thread."""
+        pending = self._pending_exec.pop(str(action.get("id") or ""), None)
+        if pending is None or action.get("kind") != EXEC_APPROVAL_KIND:
+            return  # not ours (another card kind, or a card from a previous process)
+        if etype == "action.expired":
+            return  # Hermes times out on its own ("silence is not consent"); nothing to resolve
+        session_key = pending["session_key"]
+        chat_id = pending["chat_id"]
+        if etype == "action.approved":
+            choice = exec_scope_from_action(action, allow_permanent=pending["allow_permanent"], smart_denied=pending["smart_denied"])
+        else:
+            choice = "deny"
+        count = 0
+        if _resolve_gateway_approval is not None:
+            try:
+                count = _resolve_gateway_approval(session_key, choice)
+            except Exception as e:  # pragma: no cover - defensive
+                logger.error("[%s] resolve_gateway_approval failed for %s: %s", self.name, session_key, e)
+        resume = getattr(self, "resume_typing_for_chat", None)
+        if callable(resume):
+            resume(chat_id)
+        if not count:
+            text = "⌛ Too late — the request had already timed out or been answered, so nothing was run."
+        elif choice == "deny":
+            text = "❌ Denied. The command was not run."
+        elif choice == "once":
+            text = "✅ Approved — running it this once."
+        elif choice == "session":
+            text = "✅ Approved — this pattern is allowed for the rest of the session."
+        else:
+            text = "✅ Approved — this pattern is now allowed permanently."
+        logger.info("[%s] Card %s → %s for session %s (%d resolved)", self.name, action.get("id"), choice, session_key, count)
+        await self.send(chat_id, text)
+
 
 def _parse_ts(raw: Any) -> datetime:
     try:
@@ -433,7 +592,7 @@ async def _standalone_send(pconfig, chat_id: str, message: str, *, thread_id: Op
     body = {**_target(chat_id), "type": "text", "content": message[:MAX_MESSAGE_LENGTH]}
     try:
         async with httpx.AsyncClient(timeout=15.0) as client:
-            resp = await client.post(f"{base}/agent/v1/messages", json=body, headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json", "User-Agent": "hermes-nmbr/0.1"})
+            resp = await client.post(f"{base}/agent/v1/messages", json=body, headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json", "User-Agent": "hermes-nmbr/0.2"})
         if resp.status_code >= 300:
             return {"error": f"nmbr HTTP {resp.status_code}: {resp.text[:200]}"}
         data = resp.json()
@@ -465,6 +624,6 @@ def register(ctx) -> None:
         platform_hint=(
             "You are chatting over nmbr, a private messaging app, in a 1:1 with the person who owns you. "
             "Plain text only — no markdown. Keep replies conversational and phone-sized. "
-            "Approval prompts are answered in this chat with /approve, /always or /cancel."
+            "Dangerous commands show up as an approval card the person taps (Approve / Reject); typing /approve or /deny also works."
         ),
     )

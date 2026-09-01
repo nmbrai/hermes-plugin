@@ -10,6 +10,7 @@ import pytest
 gateway = types.ModuleType("gateway"); platforms = types.ModuleType("gateway.platforms")
 base = types.ModuleType("gateway.platforms.base"); config = types.ModuleType("gateway.config")
 agent = types.ModuleType("agent"); secret_scope = types.ModuleType("agent.secret_scope")
+tools = types.ModuleType("tools"); approval = types.ModuleType("tools.approval")
 
 class Platform(Enum):
     LOCAL = "local"
@@ -49,11 +50,22 @@ class BasePlatformAdapter:
     def _mark_disconnected(self): self._running = False
     def _set_fatal_error(self, code, message, *, retryable): self._running = False; self.fatal = (code, message, retryable)
     def _wire_plugin_handlers(self, native=None): self.wired = True
+    def resume_typing_for_chat(self, chat_id): self.resumed = getattr(self, "resumed", []) + [chat_id]
     def build_source(self, chat_id, chat_name=None, chat_type="dm", user_id=None, user_name=None, message_id=None, **kw):
         return SessionSource(chat_id, chat_name, chat_type, user_id, user_name, message_id)
     async def handle_message(self, event): self.handled.append(event)
     async def send_typing(self, chat_id, metadata=None): pass
     async def get_chat_info(self, chat_id): return {}
+
+# tools.approval stand-in: records resolve calls; `pending` is how many waiters exist.
+class ApprovalRegistry:
+    def __init__(self): self.calls = []; self.pending = 1; self.timeout = 60
+    def resolve_gateway_approval(self, session_key, choice, resolve_all=False, reason=None):
+        self.calls.append((session_key, choice)); n = self.pending; self.pending = 0; return n
+    def _get_approval_timeout(self): return self.timeout
+APPROVALS = ApprovalRegistry()
+approval.resolve_gateway_approval = APPROVALS.resolve_gateway_approval
+approval._get_approval_timeout = APPROVALS._get_approval_timeout
 
 class UnscopedSecretError(Exception): pass
 def get_secret(name, default=None):
@@ -62,7 +74,12 @@ def get_secret(name, default=None):
 base.BasePlatformAdapter = BasePlatformAdapter; base.MessageEvent = MessageEvent; base.MessageType = MessageType; base.SendResult = SendResult
 config.Platform = Platform; config.PlatformConfig = PlatformConfig
 secret_scope.UnscopedSecretError = UnscopedSecretError; secret_scope.get_secret = get_secret
-sys.modules.update({"gateway": gateway, "gateway.platforms": platforms, "gateway.platforms.base": base, "gateway.config": config, "agent": agent, "agent.secret_scope": secret_scope})
+sys.modules.update({"gateway": gateway, "gateway.platforms": platforms, "gateway.platforms.base": base, "gateway.config": config, "agent": agent, "agent.secret_scope": secret_scope, "tools": tools, "tools.approval": approval})
+
+@pytest.fixture
+def approvals():
+    APPROVALS.calls.clear(); APPROVALS.pending = 1; APPROVALS.timeout = 60
+    return APPROVALS
 
 @pytest.fixture
 def PlatformConfigCls(): return PlatformConfig

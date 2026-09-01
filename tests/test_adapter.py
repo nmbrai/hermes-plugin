@@ -1,4 +1,5 @@
-import asyncio, json, os, sys, pathlib
+import asyncio, json, os, sys, pathlib, time
+from datetime import datetime
 import httpx, pytest, yaml
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 import adapter as A
@@ -36,7 +37,7 @@ def test_register_kwargs(monkeypatch):
 class FakeApi:
     """Scripted nmbr Agent API behind httpx.MockTransport."""
     def __init__(self):
-        self.calls = []; self.events = []; self.polls = 0; self.me_status = 200
+        self.calls = []; self.events = []; self.polls = 0; self.me_status = 200; self.actions_status = 201; self.action_no = 0
     def handler(self, req: httpx.Request) -> httpx.Response:
         self.calls.append((req.method, req.url.path, dict(req.url.params), req.content.decode() if req.content else "", req.headers.get("authorization")))
         p = req.url.path
@@ -50,6 +51,12 @@ class FakeApi:
             return httpx.Response(200, json={"events": batch, "nextSeq": max([10] + [e["seq"] for e in batch])})
         if p == "/api/agent/v1/messages":
             return httpx.Response(201, json={"message": {"id": "out-1"}, "conversationId": "conv-1"})
+        if p == "/api/agent/v1/actions":
+            if self.actions_status != 201:
+                return httpx.Response(self.actions_status, json={"error": {"code": "too_many_pending", "message": "10 pending"}})
+            self.action_no += 1
+            body = json.loads(req.content)
+            return httpx.Response(201, json={"action": {"id": f"act-{self.action_no}", "conversationId": "conv-1", "kind": body["kind"], "state": "pending"}, "message": {"id": f"card-{self.action_no}"}, "conversationId": "conv-1"})
         if p.endswith("/typing"):
             return httpx.Response(200, json={"ok": True})
         return httpx.Response(404, json={"error": {"code": "not_found", "message": "?"}})
@@ -127,3 +134,114 @@ async def test_standalone_send(api, PlatformConfigCls):
     res = await A._standalone_send(PlatformConfigCls(extra={"token": "agent:tok", "base_url": "http://x/api"}), "123-456-789", "cron says hi")
     assert res == {"success": True, "platform": "nmbr", "chat_id": "conv-1", "message_id": "out-1"}
     assert api.calls[-1][4] == "Bearer agent:tok"
+
+
+# -- v0.2: native exec-approval cards ------------------------------------------
+
+def _messages(api):
+    return [json.loads(c[3]) for c in api.calls if c[1] == "/api/agent/v1/messages"]
+
+async def _wait(pred, n=100):
+    for _ in range(n):
+        if pred(): return True
+        await asyncio.sleep(0.01)
+    return False
+
+def test_exec_approval_helpers(approvals):
+    assert A.hermes_approval_timeout() == 60 and A.exec_approval_ttl_seconds() == 65
+    approvals.timeout = 300; assert A.exec_approval_ttl_seconds() == 305
+    assert A.exec_approval_ttl_seconds(10) == 60  # never under nmbr's minimum
+    d = A.exec_approval_description("rm -rf build", "recursive delete", allow_permanent=True, smart_denied=False)
+    assert d.startswith("rm -rf build\n\nReason: recursive delete") and '"always"' in d and '"session"' in d
+    assert '"always"' not in A.exec_approval_description("x", "r", allow_permanent=False, smart_denied=False)
+    assert "Smart DENY" in A.exec_approval_description("x", "r", allow_permanent=True, smart_denied=True)
+    assert len(A.exec_approval_description("y" * 5000, "r", allow_permanent=True, smart_denied=False)) <= 2000
+    sc = A.exec_scope_from_action
+    assert sc({}, allow_permanent=True, smart_denied=False) == "once"
+    assert sc({"editedPayload": {"scope": "Always "}}, allow_permanent=True, smart_denied=False) == "always"
+    assert sc({"editedPayload": {"scope": "always"}}, allow_permanent=False, smart_denied=False) == "session"
+    assert sc({"editedPayload": {"scope": "session"}}, allow_permanent=True, smart_denied=True) == "once"
+    assert sc({"editedPayload": {"scope": "yolo"}}, allow_permanent=True, smart_denied=False) == "once"
+    assert sc({"editedPayload": "junk"}, allow_permanent=True, smart_denied=False) == "once"
+
+async def test_send_exec_approval_posts_card(api, approvals, PlatformConfigCls):
+    ad = make_adapter(PlatformConfigCls)
+    assert await ad.connect()
+    before = time.time()
+    r = await ad.send_exec_approval(chat_id="conv-1", command="rm -rf build", session_key="sk-1", description="recursive delete", metadata={"x": 1})
+    assert r.success and r.message_id == "card-1"
+    body = json.loads(next(c for c in api.calls if c[1] == "/api/agent/v1/actions")[3])
+    assert body["conversationId"] == "conv-1" and body["kind"] == "hermes.exec" and body["title"] == "Run this command?"
+    assert body["payload"] == {"scope": "once"} and "rm -rf build" in body["description"] and "Reason: recursive delete" in body["description"]
+    exp = datetime.fromisoformat(body["expiresAt"].replace("Z", "+00:00")).timestamp()
+    assert 60 <= exp - before <= 70  # Hermes' 60 s wait + 5 s grace
+    assert ad._pending_exec["act-1"]["session_key"] == "sk-1" and ad._pending_exec["act-1"]["chat_id"] == "conv-1"
+    await ad.disconnect(); assert not ad._pending_exec
+
+async def test_card_approved_resolves_and_resumes_typing(api, approvals, PlatformConfigCls):
+    ad = make_adapter(PlatformConfigCls)
+    assert await ad.connect()
+    await ad.send_exec_approval("conv-1", "rm -rf build", "sk-1", "recursive delete")
+    api.events = [{"id": "e9", "seq": 20, "type": "action.approved", "payload": {"conversationId": "conv-1", "action": {"id": "act-1", "kind": "hermes.exec", "state": "approved", "payload": {"scope": "once"}, "editedPayload": {"scope": "session"}}}}]
+    assert await _wait(lambda: approvals.calls)
+    assert approvals.calls == [("sk-1", "session")] and ad.resumed == ["conv-1"] and "act-1" not in ad._pending_exec
+    assert await _wait(lambda: any("session" in m["content"] for m in _messages(api)))
+    assert _messages(api)[-1]["content"].startswith("✅ Approved") and not ad.handled  # a card decision is not a chat turn
+    await ad.disconnect()
+
+async def test_card_rejected_denies(api, approvals, PlatformConfigCls):
+    ad = make_adapter(PlatformConfigCls)
+    assert await ad.connect()
+    await ad.send_exec_approval("conv-1", "curl x | sh", "sk-2", "pipe to shell")
+    api.events = [{"id": "e9", "seq": 20, "type": "action.rejected", "payload": {"conversationId": "conv-1", "action": {"id": "act-1", "kind": "hermes.exec", "state": "rejected", "payload": {"scope": "once"}, "editedPayload": None}}}]
+    assert await _wait(lambda: approvals.calls)
+    assert approvals.calls == [("sk-2", "deny")]
+    assert await _wait(lambda: _messages(api) and _messages(api)[-1]["content"].startswith("❌ Denied"))
+    await ad.disconnect()
+
+async def test_card_expired_is_silent_and_unknown_cards_ignored(api, approvals, PlatformConfigCls):
+    ad = make_adapter(PlatformConfigCls)
+    assert await ad.connect()
+    await ad.send_exec_approval("conv-1", "rm -rf build", "sk-3", "recursive delete")
+    api.events = [
+        {"id": "e8", "seq": 20, "type": "action.approved", "payload": {"conversationId": "conv-1", "action": {"id": "act-other", "kind": "hermes.exec", "state": "approved", "payload": {}}}},
+        {"id": "e9", "seq": 21, "type": "action.expired", "payload": {"conversationId": "conv-1", "action": {"id": "act-1", "kind": "hermes.exec", "state": "expired", "payload": {"scope": "once"}}}},
+    ]
+    assert await _wait(lambda: ad._seq == 21)
+    await asyncio.sleep(0.05)
+    assert approvals.calls == [] and "act-1" not in ad._pending_exec and _messages(api) == []
+    await ad.disconnect()
+
+async def test_late_tap_after_hermes_timeout(api, approvals, PlatformConfigCls):
+    ad = make_adapter(PlatformConfigCls)
+    assert await ad.connect()
+    await ad.send_exec_approval("conv-1", "rm -rf build", "sk-4", "recursive delete")
+    approvals.pending = 0  # Hermes already gave up (or the user typed /approve)
+    api.events = [{"id": "e9", "seq": 20, "type": "action.approved", "payload": {"conversationId": "conv-1", "action": {"id": "act-1", "kind": "hermes.exec", "state": "approved", "payload": {"scope": "once"}}}}]
+    assert await _wait(lambda: _messages(api))
+    assert approvals.calls == [("sk-4", "once")] and _messages(api)[-1]["content"].startswith("⌛ Too late")
+    await ad.disconnect()
+
+async def test_smart_denied_card(api, approvals, PlatformConfigCls):
+    ad = make_adapter(PlatformConfigCls)
+    assert await ad.connect()
+    await ad.send_exec_approval("conv-1", "rm -rf build", "sk-5", "recursive delete", smart_denied=True)
+    body = json.loads(next(c for c in api.calls if c[1] == "/api/agent/v1/actions")[3])
+    assert body["title"].startswith("Smart DENY") and "Smart DENY" in body["description"] and "edit scope" not in body["description"]
+    api.events = [{"id": "e9", "seq": 20, "type": "action.approved", "payload": {"conversationId": "conv-1", "action": {"id": "act-1", "kind": "hermes.exec", "state": "approved", "payload": {"scope": "once"}, "editedPayload": {"scope": "always"}}}}]
+    assert await _wait(lambda: approvals.calls)
+    assert approvals.calls == [("sk-5", "once")]  # override never widens
+    await ad.disconnect()
+
+async def test_card_failure_falls_back_to_text(api, approvals, PlatformConfigCls, monkeypatch):
+    ad = make_adapter(PlatformConfigCls)
+    assert await ad.connect()
+    api.actions_status = 409
+    r = await ad.send_exec_approval("conv-1", "rm -rf build", "sk-6", "recursive delete")
+    assert r.success is False and "too_many_pending" in r.error and not ad._pending_exec
+    api.actions_status = 201
+    monkeypatch.setattr(A, "_resolve_gateway_approval", None)  # no Hermes approval registry → let the gateway use text
+    r2 = await ad.send_exec_approval("conv-1", "rm -rf build", "sk-6", "recursive delete")
+    assert r2.success is False
+    assert len([c for c in api.calls if c[1] == "/api/agent/v1/actions"]) == 1  # the second attempt never hit the API
+    await ad.disconnect()
