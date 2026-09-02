@@ -93,6 +93,25 @@ async def test_connect_polls_and_dispatches(api, PlatformConfigCls):
     await ad.disconnect()
     assert not ad._running and ad._client is None
 
+async def test_voice_note_waits_for_transcript(api, PlatformConfigCls, monkeypatch):
+    monkeypatch.setattr(A, "TRANSCRIPT_WAIT_SECONDS", 0.05)
+    ad = make_adapter(PlatformConfigCls)
+    frm = {"nmbr": "123-456-789", "displayName": "Ahmad"}
+    api.events = [
+        {"id": "e1", "seq": 11, "type": "message.received", "payload": {"conversationId": "conv-1", "from": frm, "message": {"id": "v1", "type": "voice", "content": "", "audio": {"data": "/objects/a", "duration": "3"}, "createdAt": "2026-08-30T10:00:00Z"}}},
+        {"id": "e2", "seq": 12, "type": "message.transcript", "payload": {"conversationId": "conv-1", "messageId": "v1", "from": frm, "transcript": "call me back"}},
+        {"id": "e3", "seq": 13, "type": "message.received", "payload": {"conversationId": "conv-1", "from": frm, "message": {"id": "v2", "type": "voice", "content": "", "createdAt": "2026-08-30T10:00:01Z"}}},
+        {"id": "e4", "seq": 14, "type": "message.transcript", "payload": {"conversationId": "conv-1", "messageId": "v9", "from": frm, "transcript": None}},
+    ]
+    assert await ad.connect() is True
+    for _ in range(100):
+        if len(ad.handled) >= 2: break
+        await asyncio.sleep(0.01)
+    assert [e.text for e in ad.handled] == ["[voice note] call me back", "[voice note — no transcript]"]
+    assert ad.handled[0].message_id == "v1" and ad.handled[1].message_id == "v2"
+    assert not ad._held_voice
+    await ad.disconnect()
+
 async def test_send_and_typing(api, PlatformConfigCls):
     ad = make_adapter(PlatformConfigCls)
     assert await ad.connect()

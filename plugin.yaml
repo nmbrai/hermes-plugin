@@ -1,7 +1,7 @@
 name: nmbr
 label: nmbr
 kind: platform
-version: 0.2.0-beta.1
+version: 0.2.0-beta.2
 description: >
   nmbr platform adapter for Hermes Agent — give your agent a number.
   Your Hermes agent gets an 800-xxx-xxx nmbr; you text it from the nmbr

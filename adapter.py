@@ -130,6 +130,10 @@ def normalize_nmbr(raw: Any) -> Optional[str]:
     return f"{digits[:3]}-{digits[3:6]}-{digits[6:]}"
 
 
+# A voice note waits this long for its `message.transcript` before being delivered without one.
+TRANSCRIPT_WAIT_SECONDS = 45
+
+
 def _target(chat_id: str) -> Dict[str, str]:
     """A send target is a nmbr (``to``) or a conversation id (``conversationId``)."""
     n = normalize_nmbr(chat_id)
@@ -242,6 +246,7 @@ class NmbrAdapter(BasePlatformAdapter):
         self._seq: int = 0
         self._me: Dict[str, Any] = {}
         self._seen: Dict[str, float] = {}
+        self._held_voice: Dict[str, Any] = {}
         self._last_typing: Dict[str, float] = {}
         # Newest inbound message id per conversation: replies to the latest
         # message go top-level (like a person would); reply_to is only kept
@@ -326,6 +331,9 @@ class NmbrAdapter(BasePlatformAdapter):
             await self._client.aclose()
             self._client = None
         self._seen.clear()
+        for held in self._held_voice.values():
+            held[1].cancel()
+        self._held_voice.clear()
         self._pending_exec.clear()
         logger.info("[%s] Disconnected", self.name)
 
@@ -381,8 +389,39 @@ class NmbrAdapter(BasePlatformAdapter):
         if etype in ("action.approved", "action.rejected", "action.expired"):
             await self._on_action_event(etype, payload.get("action") or {})
             return
+        if etype == "message.transcript":
+            # nmbr transcribes a voice note AFTER message.received is queued and
+            # sends the words separately; deliver the held note as one turn.
+            msg_id = payload.get("messageId")
+            held = self._held_voice.pop(msg_id, None) if msg_id else None
+            if held:
+                held[1].cancel()
+            transcript = payload.get("transcript")
+            if not held and not transcript:
+                return  # masked, nothing waiting: nothing to say
+            base = held[0] if held else {"conversationId": payload.get("conversationId"), "from": payload.get("from") or {}, "message": {"id": msg_id, "type": "voice", "content": "", "createdAt": event.get("ts")}}
+            merged = dict(base)
+            merged["message"] = {**(base.get("message") or {}), "transcript": transcript or ""}
+            await self._dispatch_inbound(event, merged, dedupe_key=f"{msg_id}:transcript")
+            return
         if etype != "message.received":
             return
+        message = payload.get("message") or {}
+        if message.get("type") == "voice" and not (message.get("transcript") or "").strip():
+            msg_id = message.get("id")
+            if msg_id and msg_id not in self._held_voice:
+                loop = asyncio.get_running_loop()
+                handle = loop.call_later(TRANSCRIPT_WAIT_SECONDS, lambda: asyncio.ensure_future(self._flush_held_voice(msg_id)))
+                self._held_voice[msg_id] = (payload, handle, event)
+            return
+        await self._dispatch_inbound(event, payload)
+
+    async def _flush_held_voice(self, msg_id: str) -> None:
+        held = self._held_voice.pop(msg_id, None)
+        if held:
+            await self._dispatch_inbound(held[2], held[0])
+
+    async def _dispatch_inbound(self, event: Dict[str, Any], payload: Dict[str, Any], dedupe_key: Optional[str] = None) -> None:
         message = payload.get("message") or {}
         sender = payload.get("from") or {}
         conversation_id = payload.get("conversationId")
@@ -390,7 +429,7 @@ class NmbrAdapter(BasePlatformAdapter):
         msg_id = message.get("id") or event.get("id")
         if not conversation_id or not sender_nmbr or not msg_id:
             return
-        if self._is_duplicate(msg_id):
+        if self._is_duplicate(dedupe_key or msg_id):
             return
         text = describe_message(message)
         if not text:
