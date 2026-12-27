@@ -1,10 +1,10 @@
 name: nmbr
 label: nmbr
 kind: platform
-version: 0.2.0-beta.2
+version: 0.2.0-beta.10
 description: >
   nmbr platform adapter for Hermes Agent — give your agent a number.
-  Your Hermes agent gets an 800-xxx-xxx nmbr; you text it from the nmbr
+  Your Hermes agent gets its own nmbr; you text it from the nmbr
   app on your phone. Inbound via long-poll (no public URL needed), replies
   and typing over nmbr's Agent API, fail-closed approvals as native nmbr
   cards (tap Approve / Reject; /approve still works). Only httpx (already a
@@ -12,7 +12,7 @@ description: >
 author: nmbr
 requires_env:
   - name: NMBR_AGENT_TOKEN
-    description: "Agent token from the nmbr app (Agents → Yours → your agent → New token). Starts with agent:"
+    description: "Agent token. `hermes gateway setup` gets and saves it for the one-time code the nmbr app shows (Agents → Connect your AI agent); or paste one from Agents → Yours → your agent → New token. Starts with agent:"
     prompt: "nmbr agent token"
     password: true
 optional_env:

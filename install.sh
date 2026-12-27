@@ -16,7 +16,9 @@ else
   curl -fsSL "$BASE/__init__.py" -o "$DEST/__init__.py"
 fi
 echo "nmbr adapter installed to $DEST"
-echo "Next (all three steps are required):"
+echo "Next (all four steps are required):"
 echo "  1. hermes plugins enable nmbr        # answer No to tool-override; adapter never needs it"
-echo "  2. add to ~/.hermes/config.yaml:     platforms: { nmbr: { enabled: true } }  and  approvals: { mode: manual }"
-echo "  3. NMBR_AGENT_TOKEN=agent:... NMBR_ALLOWED_USERS=your-nmbr hermes gateway run"
+echo "  2. hermes gateway setup              # choose nmbr, paste the message from the nmbr app"
+echo "                                       # (Agents > Connect your AI agent), or an agent token"
+echo "  3. add to ~/.hermes/config.yaml:     platforms: { nmbr: { enabled: true } }  and  approvals: { mode: manual }"
+echo "  4. hermes gateway run"
